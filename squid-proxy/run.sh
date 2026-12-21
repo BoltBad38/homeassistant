@@ -1,3 +1,4 @@
+
 #!/usr/bin/with-contenv bashio
 
 echo "Starting Squid Proxy Add-on..."
@@ -14,199 +15,174 @@ HTTPS_LISTENER=""
 SQUID_CERT="/tmp/squid.crt"
 SQUID_KEY="/tmp/squid.key"
 
-# Ensure persistence directories exist
+# Persistence directories
 mkdir -p /data/letsencrypt/work /data/letsencrypt/logs /data/self-signed
-# Let's Encrypt dirs must be root-owned for Certbot, but world-readable for Squid to access certs
 chown -R root:root /data/letsencrypt
 chmod -R 755 /data/letsencrypt
 chown -R squid:squid /data/self-signed
 
+# HTTPS certificate setup
 if [ "$ENABLE_HTTPS" = "true" ]; then
     if [ "$PROXY_DOMAIN" = "homeassistant.local" ] || [ -z "$PROXY_DOMAIN" ]; then
-        bashio::log.warning "HTTPS Proxy enabled but no valid Domain provided. Falling back to HTTP only."
+        bashio::log.warning "Invalid HTTPS domain. Falling back to HTTP."
         ENABLE_HTTPS="false"
     else
         if [ "$USE_LETSENCRYPT" = "true" ]; then
-            bashio::log.info "Mode: Let's Encrypt (Automated)"
-            
+            bashio::log.info "Mode: Let's Encrypt"
+
             if [ -z "$LE_EMAIL" ]; then
-                bashio::log.error "Let's Encrypt enabled but no Email provided. Using self-signed fallback."
+                bashio::log.error "Missing email. Using self-signed certificate."
                 USE_LETSENCRYPT="false"
             else
-                # Define Certbot directories and logging verbosity
                 CB_LOG_OPTS="--quiet"
                 if [ "$DEBUG_MODE" = "true" ]; then
                     CB_LOG_OPTS="--verbose"
                 fi
+
                 CB_OPTS="--config-dir /data/letsencrypt --work-dir /data/letsencrypt/work --logs-dir /data/letsencrypt/logs --no-random-sleep-on-renew --non-interactive"
-                
-                bashio::log.info "Checking for existing certificates for ${PROXY_DOMAIN}..."
-                # Discover existing certs (Discovery MUST NOT be quiet or it returns nothing)
+
                 certbot certificates ${CB_OPTS} > /tmp/certs.txt 2>/dev/null || true
+
                 FOUND_PATH=$(grep -A 12 "Certificate Name: ${PROXY_DOMAIN}" /tmp/certs.txt 2>/dev/null | grep "Certificate Path:" | sed 's/.*Certificate Path: //' | xargs || true)
-                
+
                 if [ -n "$FOUND_PATH" ] && [ -r "$FOUND_PATH" ]; then
-                    bashio::log.info "Found existing Let's Encrypt certificate. (Background monitor will handle updates)"
                     LE_CERT_FILE="$FOUND_PATH"
                     LE_KEY_FILE=$(dirname "$FOUND_PATH")/privkey.pem
                 else
-                    bashio::log.info "Certificate not found or invalid. Requesting initial certificate..."
-                    # We keep this blocking as we need a cert to start the HTTPS listener
                     certbot certonly --standalone \
                         ${CB_OPTS} ${CB_LOG_OPTS} \
                         --agree-tos --email "${LE_EMAIL}" \
                         -d "${PROXY_DOMAIN}" \
                         --preferred-challenges http \
-                        --keep-until-expiring || bashio::log.error "Initial Certbot request failed! Check Port 80 forwarding."
-                    
-                    # Re-discover after attempt
+                        --keep-until-expiring || bashio::log.error "Certbot failed."
+
                     certbot certificates ${CB_OPTS} > /tmp/certs.txt 2>/dev/null || true
+
                     LE_CERT_FILE=$(grep -A 12 "Certificate Name: ${PROXY_DOMAIN}" /tmp/certs.txt 2>/dev/null | grep "Certificate Path:" | sed 's/.*Certificate Path: //' | xargs || true)
+
                     if [ -n "$LE_CERT_FILE" ]; then
                         LE_KEY_FILE=$(dirname "$LE_CERT_FILE")/privkey.pem
                     fi
                 fi
-                
-                # Final check and link
+
                 if [ -n "$LE_CERT_FILE" ] && [ -r "$LE_CERT_FILE" ]; then
-                    bashio::log.info "Success: Linking Let's Encrypt certs to Squid..."
-                    
-                    # Fix permissions so the 'squid' user can read the certificates.
                     chgrp -R squid /data/letsencrypt
                     chmod -R g+rX /data/letsencrypt
-                    
+
                     ln -sf "${LE_CERT_FILE}" "${SQUID_CERT}"
                     ln -sf "${LE_KEY_FILE}" "${SQUID_KEY}"
                 else
-                    bashio::log.error "Let's Encrypt setup failed. Falling back to self-signed."
+                    bashio::log.error "Let's Encrypt failed. Using self-signed."
                     USE_LETSENCRYPT="false"
                 fi
             fi
         fi
 
-        # --- MODE B: Self-Signed (Fallback or Default) ---
+        # Self-signed certificate
         if [ "$USE_LETSENCRYPT" != "true" ]; then
-            echo "Mode: Self-Signed Certificate"
-            
             SELF_CERT_DIR="/data/self-signed"
             mkdir -p "${SELF_CERT_DIR}"
+
             PERS_CRT="${SELF_CERT_DIR}/squid.crt"
             PERS_KEY="${SELF_CERT_DIR}/squid.key"
 
-            # Check if existing persistent cert matches domain and is readable
             if [ -r "${PERS_CRT}" ]; then
                 CURRENT_CN=$(openssl x509 -noout -subject -in "${PERS_CRT}" | sed -n 's/.*CN[ =]*//p' | sed 's/[, ].*//')
+
                 if [ "$CURRENT_CN" != "$PROXY_DOMAIN" ]; then
-                    echo "Domain changed from ${CURRENT_CN} to ${PROXY_DOMAIN}. Regenerating self-signed certificate..."
                     rm -f "${PERS_CRT}" "${PERS_KEY}"
                 fi
             fi
 
             if [ ! -r "${PERS_CRT}" ]; then
-                echo "Generating self-signed certificate for ${PROXY_DOMAIN}..."
                 openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 \
                     -keyout "${PERS_KEY}" -out "${PERS_CRT}" \
                     -subj "/C=DE/ST=Berlin/L=Berlin/O=HomeAssistant/OU=Squid/CN=${PROXY_DOMAIN}"
             fi
-            
-            # Link to runtime path
+
             ln -sf "${PERS_CRT}" "${SQUID_CERT}"
             ln -sf "${PERS_KEY}" "${SQUID_KEY}"
         fi
-        
+
         HTTPS_LISTENER="https_port 3129 cert=${SQUID_CERT} key=${SQUID_KEY}"
     fi
 fi
 
-# 2. Setup Authentication
-echo "Setting up authentication..."
-PROXY_USER=$(bashio::config 'proxy_user')
-PROXY_PASSWORD=$(bashio::config 'proxy_password')
-htpasswd -bc /tmp/passwd "${PROXY_USER}" "${PROXY_PASSWORD}"
-chown squid:squid /tmp/passwd
+# Authentication DISABLED
+echo "Proxy authentication: DISABLED"
 
-# 3. Dynamic Network Configuration
+# Network configuration
 ALLOW_ALL=$(bashio::config 'allow_all')
 NETWORK_ACL_LINES=""
 ACCESS_RULES=""
 
 if [ "$ALLOW_ALL" = "true" ]; then
-    echo "Configuring for: ALLOW ALL (Internet Access)"
-    ACCESS_RULES="http_access allow authenticated"
+    echo "WARNING: Proxy accessible from all IP addresses"
+    ACCESS_RULES="http_access allow all"
 else
-    echo "Configuring for: RESTRICTED NETWORKS"
-    # Build ACL entries for each network
+    echo "Configuring restricted local network access"
+
     for network in $(bashio::config 'allowed_networks'); do
-        echo " Adding ACL for: $network"
+        echo "Adding allowed network: $network"
         NETWORK_ACL_LINES="${NETWORK_ACL_LINES}acl allowed_net src $network\n"
     done
-    ACCESS_RULES="http_access allow authenticated allowed_net"
+
+    ACCESS_RULES="http_access allow allowed_net"
 fi
 
-# 4. Global Port Selection
+# HTTP port
 ENABLE_HTTP=$(bashio::config 'enable_http' 'true')
 HTTP_LISTENER=""
+
 if [ "$ENABLE_HTTP" = "true" ]; then
     HTTP_LISTENER="http_port 3128"
 fi
 
 if [ "$ENABLE_HTTP" != "true" ] && [ "$ENABLE_HTTPS" != "true" ]; then
-    bashio::log.error "Neither HTTP nor HTTPS remains enabled. Standardizing on HTTP 3128."
+    bashio::log.error "No proxy port enabled. Enabling HTTP 3128."
     HTTP_LISTENER="http_port 3128"
 fi
 
-# 5. Logging Configuration (Conditional)
+# Logging
 DEBUG_MODE=$(bashio::config 'debug')
-# Ensure logging directory exists and is writable by squid
+
 mkdir -p /var/log/squid
 touch /var/log/squid/access.log /var/log/squid/cache.log
 chown -R squid:squid /var/log/squid
 
 if [ "$DEBUG_MODE" = "true" ]; then
-    bashio::log.info "Logging: VERBOSE (Tailing to Console)"
     ACCESS_LOG="access_log /var/log/squid/access.log combined"
-    DEBUG_OPTIONS="debug_options ALL,1" 
-    
-    # Start background tailing only in debug mode
+    DEBUG_OPTIONS="debug_options ALL,1"
     tail -f /var/log/squid/access.log /var/log/squid/cache.log &
 else
-    bashio::log.info "Logging: MINIMAL"
     ACCESS_LOG="access_log none"
     DEBUG_OPTIONS=""
 fi
 
-# Point to real files to satisfy Squid's directory-writability check
 CACHE_LOG="cache_log /var/log/squid/cache.log"
 
-# 6. Generate Squid Config
+# Squid configuration
 echo "Generating Squid configuration..."
 NEW_SQUID_CONF="/tmp/squid.conf"
 
-# Build Dynamic Port Security
-# Port 80 is only allowed if HTTP proxying is enabled or Let's Encrypt is used.
 SAFE_PORTS_LINES="acl Safe_ports port 443"
+
 if [ "$ENABLE_HTTP" = "true" ] || [ "$USE_LETSENCRYPT" = "true" ]; then
     SAFE_PORTS_LINES="${SAFE_PORTS_LINES}\nacl Safe_ports port 80"
 fi
 
-# Prepare Caching Configuration (Calculated before writing file)
+# Cache configuration
 CACHE_CONFIG_LINES=""
-# Caching Configuration
+
 if [ "$(bashio::config 'cache_enabled')" = "true" ]; then
-    echo "Caching: ENABLED (Volatile)"
-    
-    # Get parameters
     CACHE_MEM=$(bashio::config 'cache_mem_size_mb')
     CACHE_DISK=$(bashio::config 'cache_disk_size_mb')
     CACHE_OBJ_MAX=$(bashio::config 'cache_max_object_size_mb')
-    
-    echo "Caching: ENABLED (Mem: ${CACHE_MEM}MB, Disk: ${CACHE_DISK}MB)"
-    
-    # Ensure cache directory exists (Volatile /tmp for Pi health)
+
     mkdir -p /tmp/squid_cache
     chown -R squid:squid /tmp/squid_cache
-    
-    CACHE_CONFIG_LINES="# Caching: ENABLED
+
+    CACHE_CONFIG_LINES="# Caching enabled
 cache_mem ${CACHE_MEM} MB
 maximum_object_size_in_memory 512 KB
 maximum_object_size ${CACHE_OBJ_MAX} MB
@@ -215,35 +191,23 @@ minimum_object_size 0 KB
 cache_swap_low 90
 cache_swap_high 95"
 else
-    echo "Caching: DISABLED (Privacy Mode)"
-    CACHE_CONFIG_LINES="# Caching: DISABLED
+    CACHE_CONFIG_LINES="# Caching disabled
 cache deny all"
 fi
 
-printf "# Squid Proxy Config (Auto-generated)
-# Strict Port Security
+# Generate configuration WITHOUT authentication
+printf "# Squid Proxy Config
+# Port security
 ${SAFE_PORTS_LINES}
 
 acl SSL_ports port 443
 acl CONNECT method CONNECT
 
-# Auth Setup
-auth_param basic program /usr/lib/squid/basic_ncsa_auth /tmp/passwd
-auth_param basic realm Squid Proxy
-auth_param basic credentialsttl 2 hours
-auth_param basic casesensitive on
-acl authenticated proxy_auth REQUIRED
-
-# Access Control Logic
-
-# Allow localhost manager access (stats) - MUST BE FIRST (before Safe_ports)
+# Access control
 http_access allow manager localhost
 http_access deny manager
 
-# Deny requests to certain unsafe ports
 http_access deny !Safe_ports
-
-# Deny CONNECT to other than secure SSL ports
 http_access deny CONNECT !SSL_ports
 
 ${NETWORK_ACL_LINES}
@@ -256,92 +220,76 @@ http_access deny all
 ${HTTP_LISTENER}
 ${HTTPS_LISTENER}
 
-# Performance & Stealth
+# Performance
 ${CACHE_CONFIG_LINES}
 
-via on
-forwarded_for off
+via off
+forwarded_for delete
 request_header_access X-Forwarded-For deny all
+request_header_access Via deny all
 request_header_access Proxy-Connection deny all
 request_header_access Proxy-Authorization deny all
 request_header_access Cache-Control deny all
 
-# Logging & Debugging
+# Logging
 ${ACCESS_LOG}
 ${CACHE_LOG}
 ${DEBUG_OPTIONS}
 
-# Process Management
+# Process management
 pid_filename /var/run/squid.pid
 cache_effective_user squid
 cache_effective_group squid
 " > "${NEW_SQUID_CONF}"
 
-# Atomically update config only if changed
+# Apply configuration
 if [ -f /tmp/squid.conf ] && diff "${NEW_SQUID_CONF}" /tmp/squid.conf > /dev/null; then
-    echo "Configuration unchanged. Skipping update."
+    echo "Configuration unchanged."
 else
     echo "Applying new configuration..."
     mv "${NEW_SQUID_CONF}" /tmp/squid.conf
 fi
 
-# Ensure Cache Structure Exists (Run AFTER config is valid)
+# Initialize cache if enabled
 if [ "$(bashio::config 'cache_enabled')" = "true" ]; then
     if [ ! -d "/tmp/squid_cache/00" ]; then
-        echo "Initializing Squid cache structure..."
-        # Must run as squid user or fix permissions after? AppArmor profile allows this?
-        # Standard squid -z works usually.
         squid -z -N -f /tmp/squid.conf 2>/dev/null
     fi
-    # Fix ownership because squid -z ran as root
+
     chown -R squid:squid /tmp/squid_cache
 fi
 
-# Permissions and Dirs
+# Permissions
 mkdir -p /var/cache/squid
 chown -R squid:squid /var/cache/squid /var/log/squid
 
-# 7. Let's Encrypt Renewal Monitor (Background)
+# Let's Encrypt renewal
 if [ "$USE_LETSENCRYPT" = "true" ]; then
-    bashio::log.info "Starting Let's Encrypt renewal monitor..."
     (
         while true; do
-            bashio::log.info "Running scheduled certificate renewal check..."
-            # Renew if needed and reload Squid if a new cert is deployed
             if certbot renew ${CB_OPTS} ${CB_LOG_OPTS} \
                 --preferred-challenges http \
-                --deploy-hook "echo 'Certificates updated. Reloading Squid...'; squid -k reconfigure -f /tmp/squid.conf"; then
-                bashio::log.info "Certificate renewal check completed successfully."
+                --deploy-hook "squid -k reconfigure -f /tmp/squid.conf"; then
+                bashio::log.info "Certificate renewal check completed."
             else
-                bashio::log.error "Scheduled certificate renewal check failed! Check /data/letsencrypt/logs for details."
+                bashio::log.error "Certificate renewal check failed."
             fi
-            
-            # Wait 12 hours between checks
+
             sleep 43200
         done
     ) &
 fi
 
-# Final initialization and Launch
+# Startup information
 echo "----------------------------------------------------"
-if [ "$ENABLE_HTTP" = "true" ]; then
-    echo "  Standard Proxy (HTTP)  : [ENABLED] on port 3128"
-fi
-if [ "$ENABLE_HTTPS" = "true" ]; then
-    echo "  Secure Proxy (HTTPS)   : [ENABLED] on port 3129"
-    echo "  SSL Mode               : $([ "$USE_LETSENCRYPT" = "true" ] && echo "Let's Encrypt (Trusted)" || echo "Self-Signed")"
-    echo "  SSL Certificate CN     : ${PROXY_DOMAIN}"
-fi
-echo "  Authentication         : [ENABLED] for user ${PROXY_USER}"
-echo "  Anonymity/Stealth      : [ENABLED]"
-echo "  Logging Mode           : $([ "$DEBUG_MODE" = "true" ] && echo "VERBOSE" || echo "MINIMAL")"
-echo "Done! Squid is up and running. Happy proxying!"
+echo "Standard Proxy: ${HTTP_LISTENER}"
+echo "Authentication: DISABLED"
+echo "Allowed networks: $(bashio::config 'allowed_networks')"
+echo "Logging: $([ "$DEBUG_MODE" = "true" ] && echo "VERBOSE" || echo "MINIMAL")"
+echo "Squid is starting."
 
-# Start Monitor (Ingress Dashboard)
-echo "Starting Squid Monitor on port 8099 (Gunicorn)..."
+# Monitoring dashboard
 gunicorn -w 1 --chdir /monitoring -b "[::]:8099" monitor:app &
 
-# Start Squid in the foreground
-# We removed -d 1 to keep the console clean in minimal mode.
-# Critical errors will still be captured by the container's stderr.
+# Start Squid
 exec squid -N -f /tmp/squid.conf
