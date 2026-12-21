@@ -3,6 +3,8 @@
 
 echo "Starting Squid Proxy Add-on..."
 
+source /usr/lib/bashio/bashio.sh
+
 # Core Configuration
 DEBUG_MODE=$(bashio::config 'debug')
 ENABLE_HTTP=$(bashio::config 'enable_http')
