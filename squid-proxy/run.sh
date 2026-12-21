@@ -1,7 +1,14 @@
+#!/usr/bin/env bash
 
-#!/usr/bin/with-contenv bashio
-
-source /usr/lib/bashio/bashio.sh
+# Load Home Assistant Bashio
+if [ -f /usr/lib/bashio/bashio.sh ]; then
+    source /usr/lib/bashio/bashio.sh
+elif [ -f /usr/lib/bashio ]; then
+    source /usr/lib/bashio
+else
+    echo "ERROR: Bashio not found!"
+    exit 1
+fi
 
 echo "Starting Squid Proxy Add-on..."
 
@@ -12,7 +19,6 @@ ENABLE_HTTPS=$(bashio::config 'enable_https')
 USE_LETSENCRYPT=$(bashio::config 'use_letsencrypt')
 LE_EMAIL=$(bashio::config 'letsencrypt_email')
 PROXY_DOMAIN=$(bashio::config 'proxy_domain')
-
 HTTPS_LISTENER=""
 HTTP_LISTENER=""
 
